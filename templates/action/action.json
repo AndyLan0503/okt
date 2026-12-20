@@ -1,0 +1,27 @@
+{
+  "title": "<Verb phrase: what the consumer gets>",
+  "summary": "<One line. Agents choose the action from this line alone.>",
+  "brief": "<Up to 400 characters: what it gives the caller and what cannot be undone.>",
+  "status": "draft",
+  "requires": ["<anything missing in the target repo before this can be applied; delete when active>"],
+  "when": ["<keyword>"],
+  "owners": ["@<github-handle>"],
+  "review_by": "<YYYY-MM-DD>",
+  "target_repo": "<org>/<repo bound to this node>",
+  "allowed_paths": ["<glob the rendered files must match>"],
+  "inputs": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name"],
+    "properties": {
+      "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,30}$", "description": "<what it is, and any permanence or cost>"}
+    }
+  },
+  "output": {
+    "branch": "feat/<thing>-{{name}}",
+    "title": "feat(<scope>): <what> {{name}}",
+    "body_template": "pr-body.md.tmpl",
+    "files": [{"path": "<dir>/{{name}}.tf", "template": "file.tf.tmpl"}]
+  },
+  "example": {"name": "example"}
+}

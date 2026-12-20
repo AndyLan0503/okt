@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""okt: an org knowledge graph. `okt --help` lists the commands; the code is in okt_lib/."""
+import os
+import sys
+from pathlib import Path
+
+# The engine's path as found (an `engine` folder may be a link); a link to this file itself is followed.
+_here = Path(os.path.abspath(__file__))
+sys.path.insert(0, str((_here.resolve() if _here.is_symlink() else _here).parent))
+from okt_lib.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

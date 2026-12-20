@@ -1,0 +1,65 @@
+# The engine repo's internal-name scan (docs/MULTI-ORG.md, Risks: "A public engine"). Phase 4 step 2 places it at
+# .github/workflows/namescan.yml in the engine repo.
+#
+# On `pull_request_target` GitHub runs this file from the base branch, so a pull request (a fork's included) can't
+# edit the gate or the step that holds the secret. The private list comes from the secret OKT_PRIVATE_NAMES of the
+# environment `namescan`, whose deployment branches are the default branch alone: a workflow on any other branch gets
+# no secret. The scanner comes from the trusted base (on a pull request, the base
+# commit; on a push, the default branch's previous commit), checked out into a folder of its own and run with
+# `python3 -I -S`. The change is checked out beside it as data only: nothing of it is imported or run, and the job
+# has no other step (no checkout action, no setup-python, no pip). The list is written to a temporary file, never
+# echoed. On a pull request the scan prints only how many hits it found; the push to the default branch prints each
+# hit's file and line, redacted, never the name. With no secret the scan fails: a gate that passes when it could not
+# look would let a name through.
+name: namescan
+on:
+  pull_request_target:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    environment: namescan
+    steps:
+      - name: Internal-name scan
+        env:
+          OKT_PRIVATE_NAMES: ${{ secrets.OKT_PRIVATE_NAMES }}
+          OKT_EVENT: ${{ github.event_name }}
+          OKT_BASE: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.event.before }}
+          OKT_CHANGE: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+          OKT_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -eu
+          if [ -z "${OKT_PRIVATE_NAMES:-}" ]; then
+            echo "::error::The secret OKT_PRIVATE_NAMES of the environment namescan is not set, or this run is" \
+              "not on the default branch: the name scan can't run (docs/MULTI-ORG.md, Risks)."
+            exit 1
+          fi
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/okt-scan.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$OKT_PRIVATE_NAMES" > "$work/names"
+          unset OKT_PRIVATE_NAMES
+          # The first push to a branch has no previous commit (all zeros): the pushed commit, merged already, is the
+          # base. A pull request always has its base.
+          if [ "$OKT_EVENT" = push ]; then case "$OKT_BASE" in *[!0]*) ;; *) OKT_BASE="$OKT_CHANGE" ;; esac; fi
+          checkout() {  # folder, commit, path: one commit's files, by a git of their own
+            git init -q "$1"
+            git -C "$1" fetch -q --no-tags --depth=1 "$OKT_URL" "$2"
+            git -C "$1" -c core.autocrlf=false checkout -q FETCH_HEAD -- "$3"
+          }
+          checkout "$work/base" "$OKT_BASE" tools
+          checkout "$work/change" "$OKT_CHANGE" .
+          status=0
+          (cd "$work" && python3 -I -S base/tools/okt namescan --redact --names names change) \
+            > "$work/hits" 2> "$work/summary" || status=$?
+          if [ "$OKT_EVENT" = push ]; then
+            sed 's|^change/||' "$work/hits"
+            cat "$work/summary"
+          else  # a pull request: its author may be anyone, so only the count
+            echo "okt namescan: $(wc -l < "$work/hits" | tr -d ' ') hits"
+            if [ "$status" != 0 ] && [ ! -s "$work/hits" ]; then cat "$work/summary"; fi
+          fi
+          exit "$status"

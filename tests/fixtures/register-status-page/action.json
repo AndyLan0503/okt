@@ -1,0 +1,102 @@
+{
+  "title": "Register a status page for a service",
+  "summary": "Give a service a public status page (status.example.test/<slug>) that probes one health URL and lists the regions it serves, by adding one entry to the status-page list.",
+  "brief": "Adds one entry to pages/status-pages.auto.tfvars. After review and apply the page status.example.test/<slug> probes the health URL on the interval given and shows the regions chosen. The slug is the page's public address and stays once announced. One page per service.",
+  "status": "active",
+  "when": [
+    "status page",
+    "uptime page",
+    "health check page",
+    "public status",
+    "outage page",
+    "register a status page"
+  ],
+  "owners": [
+    "@status-owner"
+  ],
+  "review_by": "2030-06-30",
+  "allowed_paths": [
+    "pages/status-pages.auto.tfvars"
+  ],
+  "inputs": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "slug",
+      "display_name",
+      "service",
+      "health_url",
+      "reason"
+    ],
+    "properties": {
+      "slug": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{1,30}$",
+        "description": "The page's address, status.example.test/<slug>: 2 to 31 characters, lower case. Stays once announced."
+      },
+      "display_name": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9' !-]{3,40}$",
+        "description": "The heading on the page, 3 to 40 characters."
+      },
+      "service": {
+        "type": "string",
+        "pattern": "^globex/[A-Za-z0-9_.-]+$",
+        "description": "The repository of the service the page reports on, as globex/<name>."
+      },
+      "health_url": {
+        "type": "string",
+        "pattern": "^https://[a-z0-9.-]+\\.test(/[A-Za-z0-9_./-]*)?$",
+        "description": "The URL the probe calls; any answer but 2xx counts as down."
+      },
+      "interval_minutes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 60,
+        "default": 5,
+        "description": "How often the probe runs, in minutes."
+      },
+      "regions": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "north",
+            "south",
+            "east"
+          ]
+        },
+        "uniqueItems": true,
+        "default": ["north"],
+        "description": "Where the probe runs. Only these three regions exist."
+      },
+      "reason": {
+        "type": "string",
+        "minLength": 10,
+        "maxLength": 1000,
+        "description": "Who reads the page and why. Goes in the PR description only."
+      }
+    }
+  },
+  "output": {
+    "branch": "feat/status-page-{{slug}}",
+    "title": "feat(status): a status page for {{service}}",
+    "body_template": "pr-body.md.tmpl",
+    "edits": [
+      {
+        "path": "pages/status-pages.auto.tfvars",
+        "kind": "hcl_map_entry",
+        "map": "status_pages",
+        "key": "{{slug}}",
+        "template": "entry.hcl.tmpl"
+      }
+    ]
+  },
+  "example": {
+    "slug": "shop",
+    "display_name": "Shop",
+    "service": "globex/shop",
+    "health_url": "https://shop.example.test/healthz",
+    "reason": "Customers ask whether the shop is down; a page answers before they write in."
+  }
+}

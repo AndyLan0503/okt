@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""okt-mcp: the org knowledge graph as an MCP server (stdio, standard library only).
+
+Claude Code starts it per session (register once with `make install-local`). Every answer comes from
+the graph built from this checkout's tree/ and catalog/, rebuilt when a file there changes, so a
+`git pull` takes effect on the next query, without a restart.
+
+Tools (three, on purpose: their definitions cost tokens in every session):
+  okt_ask    the short answer for a task, with ids for the rest
+  okt_get    one entry in full
+  okt_plan   a typed action: its inputs, or the rendered PR for given inputs (writes nothing)
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+# The engine's path as found (an `engine` folder may be a link); a link to this file itself is followed.
+_here = Path(os.path.abspath(__file__))
+sys.path.insert(0, str((_here.resolve() if _here.is_symlink() else _here).parent))
+from okt_lib import core, query  # noqa: E402
+from okt_lib.actions import InputError, plan_action  # noqa: E402
+from okt_lib.graph import action_from, load_graph  # noqa: E402
+
+SERVER = {"name": "okt", "version": "0.4.0"}
+PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+# Three tools, kept short: their definitions are sent to the model in every session. An action's input
+# schema is fetched with okt_plan only when the agent decides to use that action.
+TOOLS = [
+    {"name": "okt_ask",
+     "description": "Ask the {title} org graph before work that crosses this repo's boundary (another repo's "
+                    "API or process, cloud projects or access, org conventions). Returns the best match as a "
+                    "short answer with its source, and ids for the rest.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["task"], "properties": {
+         "task": {"type": "string", "description": "what you are about to do, in a sentence"},
+         "paths": {"type": "array", "items": {"type": "string"}, "description": "files you expect to touch"}}}},
+    {"name": "okt_get",
+     "description": "Full text of one org graph entry by id: a rule or contract, a repo (`@name`: what it "
+                    "provides, uses, and who depends on it), or an action.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"],
+                     "properties": {"id": {"type": "string"}}}},
+    {"name": "okt_plan",
+     "description": "Typed requests to other repos. With only `action`: its inputs and rules. With `inputs`: "
+                    "validates them and returns the exact PR to open (writes nothing).",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+         "action": {"type": "string", "description": "action id, e.g. @infra/register-status-page"},
+         "inputs": {"type": "object", "description": "omit to see what the action needs"}}}},
+]
+
+
+def capture(fn, **kwargs) -> tuple[int, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = fn(argparse.Namespace(**kwargs))
+    return code, (out.getvalue() + err.getvalue()).strip()
+
+
+class Server:
+    def __init__(self, repo: str | None):
+        self.repo = repo
+        self.seen: set[str] = set()  # ids already answered in full this session: never sent twice by okt_ask
+
+    def list_tools(self) -> list[dict]:
+        return TOOLS
+
+    def call(self, name: str, args) -> tuple[bool, str]:
+        if not isinstance(args, dict):
+            return False, "arguments must be an object"
+        tool = next((t for t in TOOLS if t["name"] == name), None)
+        if tool is None:
+            return False, f"unknown tool {name!r}"
+        missing = [k for k in tool["inputSchema"].get("required", []) if k not in args]
+        if missing:
+            return False, f"missing argument(s): {', '.join(missing)}"
+        g = load_graph()
+        if name == "okt_ask":
+            paths = args.get("paths") or []
+            if not str(args["task"]).strip() and not paths:
+                return False, "give a task or paths"
+            return True, query.answer_text(g, self.repo, str(args["task"]), paths, core.DEFAULT_BUDGET, self.seen)
+        if name == "okt_get":
+            text = query.get_text(g, str(args["id"]))
+            if text:
+                self.seen.add(str(args["id"]))
+            return (True, text) if text else (False, f"no entry {args['id']!r}; try okt_ask")
+        ent = g.get(str(args["action"]), "action")
+        if ent is None:
+            code, listing = capture(query.cmd_action, action_cmd="list", repo=self.repo or "auto", all=False)
+            return False, f"no action {args['action']!r}. Available here:\n{listing or '(none)'}"
+        if args.get("inputs") is None:
+            code, text = capture(query.cmd_action, action_cmd="show", id=ent["id"])
+            return code == 0, text
+        if not isinstance(args["inputs"], dict):
+            return False, "`inputs` must be an object"
+        try:
+            return True, json.dumps(plan_action(action_from(ent), args["inputs"]), indent=2)
+        except InputError as e:
+            return False, f"invalid input: {e}"
+
+    def handle(self, msg: dict) -> dict | None:
+        method, mid = msg.get("method"), msg.get("id")
+        if mid is None:  # a notification, e.g. notifications/initialized
+            return None
+        try:
+            if method == "initialize":
+                asked = (msg.get("params") or {}).get("protocolVersion")
+                result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+                          "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER}
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self.list_tools()}
+            elif method == "tools/call":
+                p = msg.get("params")
+                if not isinstance(p, dict) or not isinstance(p.get("name"), str):
+                    return {"jsonrpc": "2.0", "id": mid,
+                            "error": {"code": -32602, "message": "params must be an object with a tool name"}}
+                args = p.get("arguments")
+                ok, text = self.call(p["name"], {} if args is None else args)
+                result = {"content": [{"type": "text", "text": text}], "isError": not ok}
+            else:
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"no method {method}"}}
+        except (Exception, SystemExit) as e:  # report, never crash the session's server
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="okt-mcp")
+    ap.add_argument("--repo", help="OWNER/NAME (default: from the git origin of the working directory)")
+    args = ap.parse_args()
+    try:
+        title = core.org().title
+    except core.OrgError as e:
+        print(f"okt-mcp: {e}", file=sys.stderr)
+        return 1
+    for t in TOOLS:
+        t["description"] = t["description"].replace("{title}", title)
+    server = Server(args.repo or core.detect_repo())
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            reply = server.handle(msg) if isinstance(msg, dict) else {
+                "jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batches are not supported"}}
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

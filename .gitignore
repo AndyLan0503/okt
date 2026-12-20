@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Built on demand; written by `okt build` only to inspect.
+/graph.json
+/index.json

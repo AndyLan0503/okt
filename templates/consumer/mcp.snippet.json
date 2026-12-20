@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "okt": {
+      "type": "stdio",
+      "command": "sh",
+      "args": ["-c", "h=\"${OKT_HOME:-$HOME/.cache/okt/{{org}}/tree}\"; e=\"$h\"; [ -f \"$h/engine/tools/okt-mcp\" ] && e=\"$h/engine\"; exec python3 \"$e/tools/okt-mcp\""]
+    }
+  }
+}
