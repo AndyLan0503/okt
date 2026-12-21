@@ -275,7 +275,7 @@ Each step ships with tests, as v1 did. Step 6 changes another repo, so it goes t
 1. **Repo list source:** `gh repo list` (needs the GitHub CLI logged in) or a checked-in `repos.txt` (explicit, works without `gh`). Proposal: support both, prefer `gh`.
 2. **Unmanaged repos:** include every org repo (complete picture, more noise) or only listed ones. Proposal: include all, ranked below managed repos in search.
 3. **Sync age threshold:** 10 days to warn assumes a weekly sync.
-4. **How `okt manifest check` reaches other repos:** each repo needs `okt` to validate. Proposal: repos call `$OKT_HOME/tools/okt manifest check`, which works locally after `install-local`, and skip the check with a notice when `OKT_HOME` is unset.
+4. **How `okt manifest check` reaches other repos:** each repo needs `okt` to validate. As built: each repo's `make org-check` (written by `okt standard init`) calls `$OKT_HOME/engine/tools/okt`, or `$OKT_HOME/tools/okt` where the checkout is the engine itself, which works locally after `install-local`. It skips the check with a notice when `OKT_HOME` is unset, and fails when `OKT_HOME` holds no okt.
 
 ## 17. Implementation notes
 

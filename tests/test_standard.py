@@ -380,6 +380,89 @@ class StandardTest(RepoCase):
                       self.check()[1])
 
 
+# The org-check block the first engine wrote, as a repo standardized then holds it (for the fixture org).
+FIRST_ORG_CHECK = """
+# The globex org standard and this repo's .globex/ manifest (okt comes from a globex/org-knowledge-tree
+# checkout; `make install-local` there sets OKT_HOME). Skipped, with a notice, where okt isn't installed.
+OKT ?= $(OKT_HOME)/tools/okt
+org-check: ## The globex org standard and the .globex/ manifest
+\t@if [ -n "$(OKT_HOME)" ] && [ -x "$(OKT)" ]; then "$(OKT)" standard check && "$(OKT)" manifest check; \\
+\telse echo "org-check: skipped (okt not installed; run make install-local in org-knowledge-tree)"; fi
+"""
+
+
+class OrgCheckTest(RepoCase):
+    """`make org-check` in a standardized repo, against a content checkout that holds the engine at engine/ (a
+    submodule) and one that is the engine's own folder, run by make with OKT_HOME as the session hook exports it."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(BOOTSTRAP_LIKE)
+        code, out = self.okt("standard", "init", "--dir", str(self.repo), "--summary", "A demo app.", "--owner", "@o")
+        self.assertEqual(code, 0, out)
+        (self.content / "engine").symlink_to(HERE.parent)  # the content root of a submodule layout
+
+    def make(self, okt_home: str | None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("OKT_", "MAKE"))}
+        if okt_home is not None:
+            env["OKT_HOME"] = okt_home
+        return subprocess.run(["make", "org-check"], cwd=self.repo, capture_output=True, text=True, env=env,
+                              timeout=120)
+
+    def test_with_the_engine_at_engine_it_runs_the_checks(self):
+        r = self.make(str(self.content))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("okt standard check: ", r.stdout)
+        self.assertNotIn("skipped", r.stdout)
+        # And they are the checks: a repo that drifts fails them.
+        (self.repo / ".claude" / "settings.json").write_text("{}\n")
+        r = self.make(str(self.content))
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[FAIL] the org's plugins", r.stdout)
+
+    def test_a_checkout_that_holds_the_engine_at_its_root_still_works(self):
+        flat = self.base / "flat"
+        shutil.copytree(self.content, flat, symlinks=True)
+        (flat / "engine").unlink()
+        (flat / "tools").symlink_to(HERE.parent / "tools")
+        r = self.make(str(flat))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("okt standard check: ", r.stdout)
+
+    def test_an_okt_home_with_no_okt_fails_and_an_unset_one_skips(self):
+        empty = self.base / "no-engine"
+        empty.mkdir()
+        r = self.make(str(empty))
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"org-check: no okt in OKT_HOME ({empty})", r.stderr)
+        r = self.make(None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("org-check: skipped (okt not installed", r.stdout)
+
+    def test_init_replaces_the_first_engines_block_and_check_fails_until_it_does(self):
+        mk = self.repo / "Makefile"
+        mk.write_text(mk.read_text().replace(standard.make_target(), FIRST_ORG_CHECK))
+        self.assertIn("OKT ?= $(OKT_HOME)/tools/okt", mk.read_text())
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("[FAIL] the org-check block is the current one", out)
+        code, out = self.okt("standard", "init", "--dir", str(self.repo))
+        self.assertIn("+ updated the org-check block in the Makefile", out)
+        text = mk.read_text()
+        self.assertTrue(text.startswith("check: lint test org-check ## Everything"), text)
+        self.assertTrue(text.endswith(standard.make_target()), text)
+        self.assertNotIn("OKT ?=", text)
+        self.assertEqual(self.check()[0], 0)
+        self.assertEqual(self.make(str(self.content)).returncode, 0)
+
+    def test_a_block_the_repo_edited_is_left_as_it_is(self):
+        mk = self.repo / "Makefile"
+        edited = FIRST_ORG_CHECK.replace("Skipped, with a notice", "Skipped here")
+        mk.write_text(mk.read_text().replace(standard.make_target(), edited))
+        self.okt("standard", "init", "--dir", str(self.repo))
+        self.assertIn(edited, mk.read_text())
+
+
 class SessionStartTest(RepoCase):
     def start(self) -> str:
         cwd = os.getcwd()

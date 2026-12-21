@@ -69,14 +69,17 @@ def load_list(path: Path) -> Names:
 
 def derived_names(words: set[str] = frozenset()) -> set[str]:
     """The names that tie text to the content repo's org, from its config and its graph: the org, its title, manifest
-    directory, marketplaces and their sources, its plugins but the SDLC one, its bootstrap tool, every repo's full
-    name and its short name unless that is a plain word (`words`), the owner handles of the tree and its repos, and
-    the GitHub owners and repos the tree names (`@handle`, `github.com/<owner>/<repo>`), other than the org's and
-    Anthropic's. A repo's aliases are routing words ("web", "ios app"), so they are left out."""
+    directory, marketplaces and their sources but the SDLC plugin's (the engine's own), its plugins but the SDLC one,
+    its bootstrap tool, every repo's full name and its short name unless that is a plain word (`words`), the owner
+    handles of the tree and its repos, and the GitHub owners and repos the tree names (`@handle`,
+    `github.com/<owner>/<repo>`), other than the org's and Anthropic's. A repo's aliases are routing words ("web",
+    "ios app"), so they are left out."""
     from .graph import load_graph
     o = core.org()
     names = {o.org, o.title, o.repo, o.manifest_dir, o.manifest_dir.lstrip(".")}
-    names |= {n for n, _ in o.marketplaces} | {src for _, src in o.marketplaces}
+    # The SDLC plugin's marketplace is the engine's (`sdlc@okt`), which every org shares, so it names no one org.
+    engine_market = o.sdlc_plugin.split("@")[1]
+    names |= {x for n, src in o.marketplaces if n != engine_market for x in (n, src)}
     names |= {p.split("@")[0] for p in o.plugins} - {o.plugin_name}
     short = set()
     for e in load_graph().entities.values():

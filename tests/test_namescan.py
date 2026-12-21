@@ -190,6 +190,36 @@ class ScanTest(unittest.TestCase):
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
 
 
+class DerivedNamesTest(unittest.TestCase):
+    """The names a content repo's config adds, through the CLI with OKT_ROOT naming the content repo."""
+
+    def test_the_marketplace_the_sdlc_plugin_comes_from_is_the_engines_and_names_no_org(self):
+        from orgconf import globex_config, write_org
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        config = globex_config()
+        config.update(sdlc_plugin="sdlc@okt", plugins=["sdlc@okt", "globex@globex"],
+                      marketplaces={"okt": "Engineer/okt", "globex": "globex/plugins"},
+                      retired_plugins=["sdlc@globex"])
+        write_org(base / "content", config)
+        (base / "content" / "tree").mkdir()
+        (base / "content" / "tree" / "NODE.md").write_text("---\nkind: node\ntitle: Org\nsummary: root\n"
+                                                           "owners: [\"@o\"]\n---\nOrg body.\n")
+        (base / "names").write_text("# nothing private but what the config gives\n")
+        src = base / "src"
+        src.mkdir()
+        (src / "engine.md").write_text("Install okt: `/plugin marketplace add Engineer/okt`, then enable sdlc@okt.\n")
+        (src / "org.md").write_text("The globex/plugins marketplace.\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OKT_")}
+        r = subprocess.run([sys.executable, "-I", str(HERE.parent / "tools" / "okt"), "namescan", "--names",
+                            str(base / "names"), str(src)], capture_output=True, text=True, cwd=base,
+                           env={**env, "OKT_ROOT": str(base / "content")}, timeout=120)
+        self.assertEqual(r.stdout.splitlines(), [f"{src}/org.md:1: globex", f"{src}/org.md:1: globex/plugins"],
+                         r.stderr)
+        self.assertIn("2 files examined", r.stderr)
+
+
 class EngineCITest(unittest.TestCase):
     """The engine repo's CI, in two workflows: ci.yml runs its tests with no secret, and namescan.yml runs the name
     scan on `pull_request_target`, so GitHub runs the base branch's copy of it, with the list from the secret of an
