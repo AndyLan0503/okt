@@ -8,7 +8,7 @@ argument-hint: "[task or question]"
 
 Your session started with a short index: which node this repo is, the org rules that always apply (one line each), and how to ask. Everything else is fetched when you need it, so that it costs nothing when you don't.
 
-`okt` is the MCP tools `okt_ask`, `okt_get` and `okt_plan`, or the CLI at `$OKT_HOME/tools/okt`.
+`okt` is the MCP tools `okt_ask`, `okt_get` and `okt_plan`, or the CLI at `$OKT_HOME/engine/tools/okt` (`$OKT_HOME/tools/okt` where the checkout is the engine itself).
 
 ## When to ask
 

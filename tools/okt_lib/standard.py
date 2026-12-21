@@ -210,15 +210,42 @@ long session. Specs go in `docs/specs/`, ADRs in `docs/adr/`.
 
 
 def make_target() -> str:
+    """The Makefile's org-check block. okt is at engine/tools/okt in a content checkout that holds the engine as its
+    submodule, and at tools/okt in one that is the engine's own folder."""
     o = core.org()
+    name = o.repo.split('/')[1]
     return f"""
+# The {o.org} org standard and this repo's {o.manifest_dir}/ manifest (okt comes from a {o.repo}
+# checkout, at engine/tools/okt or tools/okt there; `make install-local` there sets OKT_HOME). Skipped, with a
+# notice, where OKT_HOME is unset; fails where OKT_HOME holds no okt.
+org-check: ## The {o.org} org standard and the {o.manifest_dir}/ manifest
+\t@if [ -z "$(OKT_HOME)" ]; then echo "org-check: skipped (okt not installed; run make install-local in {name})"; \\
+\telse okt="$(OKT_HOME)/engine/tools/okt"; [ -x "$$okt" ] || okt="$(OKT_HOME)/tools/okt"; \\
+\tif [ -x "$$okt" ]; then "$$okt" standard check && "$$okt" manifest check; \\
+\telse echo "org-check: no okt in OKT_HOME ($(OKT_HOME)): run git submodule update --init there" >&2; \\
+\texit 1; fi; fi
+"""
+
+
+def previous_make_targets() -> list[str]:
+    """The org-check blocks earlier engines wrote, each exactly as written, oldest first. `init` replaces one it finds
+    whole with `make_target()`; a block the repo edited is its own."""
+    o = core.org()
+    return [f"""
 # The {o.org} org standard and this repo's {o.manifest_dir}/ manifest (okt comes from a {o.repo}
 # checkout; `make install-local` there sets OKT_HOME). Skipped, with a notice, where okt isn't installed.
 OKT ?= $(OKT_HOME)/tools/okt
 org-check: ## The {o.org} org standard and the {o.manifest_dir}/ manifest
 \t@if [ -n "$(OKT_HOME)" ] && [ -x "$(OKT)" ]; then "$(OKT)" standard check && "$(OKT)" manifest check; \\
 \telse echo "org-check: skipped (okt not installed; run make install-local in {o.repo.split('/')[1]})"; fi
-"""
+"""]
+
+
+def upgraded_make(make: str) -> str:
+    """The Makefile with each earlier org-check block `okt standard` wrote replaced by the current one."""
+    for old in previous_make_targets():
+        make = make.replace(old.lstrip("\n"), make_target().lstrip("\n"))
+    return make
 
 
 def pr_title_workflow() -> str:
@@ -334,6 +361,7 @@ def checks(top: Path) -> list[tuple[bool, str, str]]:
          set_up("its Makefile", "add a Makefile with a `check` target that runs the repo's tests"))
     need(target is not None and "org-check" in target.split() and "\norg-check:" in make,
          "`make check` runs the org checks (org-check)")
+    need(upgraded_make(make) == make, "the org-check block is the current one (it finds okt at engine/tools/okt)")
     mf = top / manifest_dir() / MANIFEST_FILE
     if mf.exists():
         errors = load_published(top / manifest_dir(), core.detect_repo(str(top)) or f"{o.org}/{top.name}").errors
@@ -497,6 +525,10 @@ def init(top: Path, summary: str = "", owners: list[str] | None = None) -> tuple
     mk = top / "Makefile"
     if mk.exists():
         make = mk.read_text()
+        new = upgraded_make(make)
+        if new != make:
+            _write(mk, new, done, "updated the org-check block in the Makefile")
+            make = new
         new = make if "\norg-check:" in make else make.rstrip("\n") + "\n" + make_target()
         target = check_target(new)
         if target is not None and "org-check" not in target.split():
