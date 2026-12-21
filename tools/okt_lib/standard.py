@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 from . import core
+from . import org as org_config
 from .manifest import MANIFEST_FILE, load_published, manifest_dir, yaml_str
 
 # The bootstrap tool is the org's (okt.org.json `bootstrap`: its repo, the commit every repo is bootstrapped from so
@@ -55,8 +56,50 @@ PR_TITLE = Path(".github/workflows/pr-title.yml")
 PR_GATE = Path(".github/workflows/pr-gate.yml")
 
 
+# The text `okt standard` writes names the org, its content repo and manifest directory, and the SDLC plugin. A repo
+# that moves to another org, or whose org renames its plugin, holds that text with other values: `init` recognizes it
+# by its fixed words, with each of these fields as any value the org config allows (org.py), and the same value
+# wherever a field recurs. Text that differs in anything else is the repo's own, and stays.
+FIELDS = {"org": r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?", "owner": r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?",
+          "name": r"[a-z0-9._-]{1,100}", "manifest_dir": org_config.MANIFEST_DIR.pattern,
+          "plugin": org_config.SLUG.pattern}
+
+
+def field(name: str) -> str:
+    """A stand-in for the field `name` in text `okt standard` writes, which `shape()` turns into a pattern."""
+    return f"\0{name}\0"
+
+
+def shape(text: str) -> str:
+    """A pattern for `text`, written with `field()` stand-ins: its fixed parts exactly, each field as any value
+    FIELDS allows, and a field that recurs as the value it had first."""
+    out, seen = [], set()
+    for i, part in enumerate(re.split("\0(\\w+)\0", text)):
+        if i % 2 == 0:
+            out.append(re.escape(part))
+        elif part in seen:
+            out.append(f"(?P={part})")
+        else:
+            seen.add(part)
+            out.append(f"(?P<{part}>{FIELDS[part]})")
+    return "".join(out)
+
+
+def _pr_title_mark(org: str) -> str:
+    return f"{org} org standard: PR titles start with a gitmoji"
+
+
 def pr_title_mark() -> str:
-    return f"{core.org().org} org standard: PR titles start with a gitmoji"
+    return _pr_title_mark(core.org().org)
+
+
+# The comment line that carries the mark, in the title workflow `init` writes and in a PR gate that runs the check.
+MARK_LINE = re.compile(rf"^(#[ \t]*){shape(_pr_title_mark(field('org')))}", re.M)
+
+
+def marked(text: str) -> str:
+    """`text` with the gitmoji title check's mark, written for any org, naming this one."""
+    return MARK_LINE.sub(lambda m: m.group(1) + pr_title_mark(), text)
 
 
 def replaced() -> list[str]:
@@ -113,20 +156,26 @@ def _section(name: str) -> list[str]:
     return agreement(name).split(MANAGED_SECTION + "\n", 1)[1].split("\n")
 
 
-def _rewrites(doc: str) -> tuple[dict[str, str], list[tuple[str, str]]]:
-    """In `doc`, the whole lines and the sentences `okt standard` wrote with an old plugin's name (`renamed_from`),
-    each with what it writes now."""
+Rewrites = list[tuple[re.Pattern, str]]
+
+
+def _rewrites(doc: str) -> tuple[Rewrites, Rewrites, Rewrites]:
+    """In `doc`, what `okt standard` wrote for any org and with any SDLC plugin's name (an old one in `renamed_from`,
+    or another org's), each as a pattern with what it writes now: the whole lines of its section (AGENTS.md's "How
+    changes ship"; all of .gitignore), the whole lines it writes elsewhere in AGENTS.md, and the sentences."""
     o = core.org()
-    lines: dict[str, str] = {}
-    sentences: list[tuple[str, str]] = []
-    for old, _new in o.renamed_from:
-        if doc == "AGENTS.md":
-            lines.update({a: b for a, b in zip(_section(old), _section(o.plugin_name)) if a != b})
-        if doc == ".gitignore":
-            lines[handoffs_comment(old)] = handoffs_comment()
-        if doc in ("AGENTS.md", "CONTRIBUTING.md"):
-            sentences += [(a, b) for (_p, a), (_q, b) in zip(references(old), references())]
-    return lines, sentences
+    section: Rewrites = []
+    lines: Rewrites = []
+    sentences: Rewrites = []
+    if doc == "AGENTS.md":
+        section += [(re.compile(shape(a)), b) for a, b in zip(_section(field("plugin")), _section(o.plugin_name))
+                    if a != b]
+        lines.append((AGREEMENT_LINE, agreement_line()))
+    if doc == ".gitignore":
+        section.append((re.compile(shape(handoffs_comment(field("plugin")))), handoffs_comment()))
+    if doc in ("AGENTS.md", "CONTRIBUTING.md"):
+        sentences += [(re.compile(shape(a)), b) for (_p, a), (_q, b) in zip(references(field("plugin")), references())]
+    return section, lines, sentences
 
 
 def _old_names() -> re.Pattern | None:
@@ -151,17 +200,22 @@ def renamed(text: str, doc: str) -> str:
     the SDLC plugin's: a repo standardized before the plugin split moves to the new names. Lines the repo wrote,
     history among them, stay as they are."""
     lines = text.split("\n")
-    whole, sentences = _rewrites(doc)
+    section, whole, sentences = _rewrites(doc)
     where = managed(lines) if doc == "AGENTS.md" else range(len(lines))
     out = []
     for i, line in enumerate(lines):
-        if i in where and line in whole:
-            line = whole[line]
-        else:
+        new = next((b for a, b in (section if i in where else []) + whole if a.fullmatch(line)), None)
+        if new is None:
+            new = line
             for a, b in sentences:
-                line = line.replace(a, b)
-        out.append(line)
+                new = a.sub(lambda _m, b=b: b, new)
+        out.append(new)
     return "\n".join(out)
+
+
+# An SDLC skill or role of any plugin: `/acme:ship`, `acme:implementer`.
+ANY_SDLC_NAME = re.compile(rf"(?<![\w.:-])/?{org_config.SLUG.pattern}:"
+                           rf"({'|'.join(map(re.escape, SDLC_SKILLS + SDLC_ROLES))})(?![\w-])")
 
 
 def old_names(text: str, doc: str) -> tuple[list[str], list[tuple[int, str]]]:
@@ -171,7 +225,7 @@ def old_names(text: str, doc: str) -> tuple[list[str], list[tuple[int, str]]]:
     after = renamed(text, doc).split("\n")
     for a, b in zip(text.split("\n"), after):
         if a != b:
-            gone = {m.group(0) for m in old_names_in(a)} - {m.group(0) for m in old_names_in(b)}
+            gone = {m.group(0) for m in ANY_SDLC_NAME.finditer(a)} - {m.group(0) for m in ANY_SDLC_NAME.finditer(b)}
             ours |= gone or {old for old, _new in core.org().renamed_from if f"`{old}`" in a}
     return sorted(ours), [(i + 1, line.strip()) for i, line in enumerate(after) if old_names_in(line)]
 
@@ -185,15 +239,23 @@ def now_named(line: str) -> str:
 AGREEMENT_HEADING = "## Working agreement for agents"
 
 
+def agreement_line(org: str | None = None) -> str:
+    """The line of the agreement section that names the org (this one by default)."""
+    return (f"The {org or core.org().org} org working agreement applies (`okt get working-agreement`; the org guard "
+            "enforces it). In short:")
+
+
+AGREEMENT_LINE = re.compile(shape(agreement_line(field("org"))))  # the line, written for any org
+
+
 def agreement(name: str | None = None) -> str:
     """The org's agreement section and "How changes ship", naming the commands of the plugin `name` (the SDLC
     plugin's by default; an old name gives the text `init` wrote before a rename)."""
-    o = core.org()
-    name = name or o.plugin_name
+    name = name or core.org().plugin_name
     cmd = lambda skill: f"/{name}:{skill}"  # noqa: E731
     return f"""{AGREEMENT_HEADING}
 
-The {o.org} org working agreement applies (`okt get working-agreement`; the org guard enforces it). In short:
+{agreement_line()}
 start from a stated task and stay in scope; tests are the contract; gitmoji commits on a `<type>/<slug>` branch;
 agents commit and push their own branches and open PRs, and a human merges; `--force-with-lease` only on your own
 branch; never bypass hooks or CI; secrets stay secret; no AI attribution in commits, PRs or comments; applies, deploys and publishing happen in
@@ -209,16 +271,14 @@ long session. Specs go in `docs/specs/`, ADRs in `docs/adr/`.
 """
 
 
-def make_target() -> str:
-    """The Makefile's org-check block. okt is at engine/tools/okt in a content checkout that holds the engine as its
-    submodule, and at tools/okt in one that is the engine's own folder."""
-    o = core.org()
-    name = o.repo.split('/')[1]
+def _org_check(org: str, manifest_dir: str, owner: str, name: str) -> str:
+    """The org-check block this engine writes. okt is at engine/tools/okt in a content checkout that holds the engine
+    as its submodule, and at tools/okt in one that is the engine's own folder."""
     return f"""
-# The {o.org} org standard and this repo's {o.manifest_dir}/ manifest (okt comes from a {o.repo}
+# The {org} org standard and this repo's {manifest_dir}/ manifest (okt comes from a {owner}/{name}
 # checkout, at engine/tools/okt or tools/okt there; `make install-local` there sets OKT_HOME). Skipped, with a
 # notice, where OKT_HOME is unset; fails where OKT_HOME holds no okt.
-org-check: ## The {o.org} org standard and the {o.manifest_dir}/ manifest
+org-check: ## The {org} org standard and the {manifest_dir}/ manifest
 \t@if [ -z "$(OKT_HOME)" ]; then echo "org-check: skipped (okt not installed; run make install-local in {name})"; \\
 \telse okt="$(OKT_HOME)/engine/tools/okt"; [ -x "$$okt" ] || okt="$(OKT_HOME)/tools/okt"; \\
 \tif [ -x "$$okt" ]; then "$$okt" standard check && "$$okt" manifest check; \\
@@ -227,24 +287,47 @@ org-check: ## The {o.org} org standard and the {o.manifest_dir}/ manifest
 """
 
 
-def previous_make_targets() -> list[str]:
-    """The org-check blocks earlier engines wrote, each exactly as written, oldest first. `init` replaces one it finds
-    whole with `make_target()`; a block the repo edited is its own."""
-    o = core.org()
-    return [f"""
-# The {o.org} org standard and this repo's {o.manifest_dir}/ manifest (okt comes from a {o.repo}
+def _first_org_check(org: str, manifest_dir: str, owner: str, name: str) -> str:
+    """The org-check block the first engine wrote."""
+    return f"""
+# The {org} org standard and this repo's {manifest_dir}/ manifest (okt comes from a {owner}/{name}
 # checkout; `make install-local` there sets OKT_HOME). Skipped, with a notice, where okt isn't installed.
 OKT ?= $(OKT_HOME)/tools/okt
-org-check: ## The {o.org} org standard and the {o.manifest_dir}/ manifest
+org-check: ## The {org} org standard and the {manifest_dir}/ manifest
 \t@if [ -n "$(OKT_HOME)" ] && [ -x "$(OKT)" ]; then "$(OKT)" standard check && "$(OKT)" manifest check; \\
-\telse echo "org-check: skipped (okt not installed; run make install-local in {o.repo.split('/')[1]})"; fi
-"""]
+\telse echo "org-check: skipped (okt not installed; run make install-local in {name})"; fi
+"""
+
+
+# Every org-check block an engine has written, oldest first, the current one last.
+ORG_CHECKS = (_first_org_check, _org_check)
+
+
+def _for_this_org(render) -> str:
+    o = core.org()
+    return render(o.org, o.manifest_dir, *o.repo.split("/"))
+
+
+def make_target() -> str:
+    """The Makefile's org-check block, for this org."""
+    return _for_this_org(_org_check)
+
+
+def previous_make_targets() -> list[str]:
+    """The org-check blocks earlier engines wrote for this org, each exactly as written, oldest first."""
+    return [_for_this_org(render) for render in ORG_CHECKS[:-1]]
+
+
+# Each org-check block an engine wrote, for any org, standing whole from the start of a line.
+ORG_CHECK_SHAPES = [re.compile("^" + shape(render(*map(field, ("org", "manifest_dir", "owner", "name"))).lstrip("\n")),
+                               re.M) for render in ORG_CHECKS]
 
 
 def upgraded_make(make: str) -> str:
-    """The Makefile with each earlier org-check block `okt standard` wrote replaced by the current one."""
-    for old in previous_make_targets():
-        make = make.replace(old.lstrip("\n"), make_target().lstrip("\n"))
+    """The Makefile with each org-check block `okt standard` wrote, by any engine and for any org (a repo that moved
+    from another org holds that org's), replaced by this org's current one. A block the repo edited is its own."""
+    for pattern in ORG_CHECK_SHAPES:
+        make = pattern.sub(lambda _m: make_target().lstrip("\n"), make)
     return make
 
 
@@ -328,12 +411,15 @@ def checks(top: Path) -> list[tuple[bool, str, str]]:
     need(text, "AGENTS.md exists", "run `okt standard bootstrap` (`okt get new-repo`)")
     imports = [p for p in (top / "CLAUDE.md", top / ".claude" / "CLAUDE.md") if p.exists() and "AGENTS.md" in p.read_text()]
     need(imports, "CLAUDE.md imports AGENTS.md", "add `@AGENTS.md` to CLAUDE.md")
-    need(AGREEMENT_HEADING in text and "okt get working-agreement" in text,
+    other_org = [line for line in text.split("\n") if AGREEMENT_LINE.fullmatch(line) and line != agreement_line()]
+    need(AGREEMENT_HEADING in text and "okt get working-agreement" in text and not other_org,
          "AGENTS.md points to the org working agreement")
     o = core.org()
     need(o.command("ship") in text, f"AGENTS.md says how changes ship ({o.command('ship')})",
          f"edit the \"How changes ship\" section of AGENTS.md to name {o.command('ship')}; `okt standard init` "
-         "rewrites only the lines it wrote there" if MANAGED_SECTION in text else "run `okt standard init`")
+         "rewrites only the lines it wrote there"
+         if MANAGED_SECTION in text and o.command("ship") not in renamed(text, "AGENTS.md")
+         else "run `okt standard init`")
     for doc in ("AGENTS.md", "CONTRIBUTING.md", ".gitignore"):
         body = (top / doc).read_text() if (top / doc).exists() else ""
         stale = [s.replace("\\", "") for s in STALE if re.search(s, body)]
@@ -361,7 +447,12 @@ def checks(top: Path) -> list[tuple[bool, str, str]]:
          set_up("its Makefile", "add a Makefile with a `check` target that runs the repo's tests"))
     need(target is not None and "org-check" in target.split() and "\norg-check:" in make,
          "`make check` runs the org checks (org-check)")
-    need(upgraded_make(make) == make, "the org-check block is the current one (it finds okt at engine/tools/okt)")
+    # Current only as `init` writes it for this org, byte for byte.
+    need(make_target().lstrip("\n") in make, "the org-check block is the current one (it finds okt at engine/tools/okt)",
+         "run `okt standard init`, which replaces it with the current one"
+         if "\norg-check:" not in make or upgraded_make(make) != make else
+         "it was edited by hand, so `okt standard init` leaves it: update it by hand, or delete it and run "
+         "`okt standard init`, which writes the current one")
     mf = top / manifest_dir() / MANIFEST_FILE
     if mf.exists():
         errors = load_published(top / manifest_dir(), core.detect_repo(str(top)) or f"{o.org}/{top.name}").errors
@@ -485,6 +576,10 @@ def init(top: Path, summary: str = "", owners: list[str] | None = None) -> tuple
             p.unlink()
             done.append(f"removed {rel} ({why})")
     # Gitmoji PR titles
+    for rel in (PR_TITLE, PR_GATE):
+        text = (top / rel).read_text() if (top / rel).exists() else ""
+        if marked(text) != text:
+            _write(top / rel, marked(text), done, f"named {o.org} in the gitmoji title check's mark in {rel}")
     pt = top / PR_TITLE
     current = pt.read_text() if pt.exists() else ""
     if not _title_checked(top):

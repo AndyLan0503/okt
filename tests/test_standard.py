@@ -14,7 +14,7 @@ from unittest import mock
 
 from test_okt import okt  # noqa: F401  (puts tools/ on sys.path)
 from okt_lib import standard  # noqa: E402
-from orgconf import globex_config, write_org  # noqa: E402
+from orgconf import globex_config, org_config, write_org  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -461,6 +461,101 @@ class OrgCheckTest(RepoCase):
         mk.write_text(mk.read_text().replace(standard.make_target(), edited))
         self.okt("standard", "init", "--dir", str(self.repo))
         self.assertIn(edited, mk.read_text())
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn(EDITED_BLOCK_FAIL, out)
+
+
+# What `check` says about an org-check block the repo edited, which `init` leaves alone.
+EDITED_BLOCK_FAIL = ("[FAIL] the org-check block is the current one (it finds okt at engine/tools/okt): it was edited "
+                     "by hand, so `okt standard init` leaves it: update it by hand, or delete it and run "
+                     "`okt standard init`, which writes the current one")
+
+
+class MovedOrgTest(RepoCase):
+    """A repo that moves from one org to another (acme to globex) keeps what acme's `okt standard` wrote: the
+    org-check block of an earlier engine, the gitmoji title check's mark, and the lines of AGENTS.md, CONTRIBUTING.md
+    and .gitignore that name acme and its SDLC plugin. `check` under globex fails on them and `init` under globex
+    rewrites them."""
+
+    def setUp(self):
+        super().setUp()
+        self.acme = self.base / "acme"
+        write_org(self.acme, org_config())  # org acme, whose SDLC plugin is `acme`
+        self.write(BOOTSTRAP_LIKE)
+        with self.serving(self.acme):
+            code, out = self.okt("standard", "init", "--dir", str(self.repo), "--summary", "A demo app.",
+                                 "--owner", "@o")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.check()[0], 0)
+            self.acme_block, = standard.previous_make_targets()
+            mk = self.repo / "Makefile"
+            # As a repo acme standardized with the first engine holds it.
+            mk.write_text(mk.read_text().replace(standard.make_target(), self.acme_block))
+
+    @contextlib.contextmanager
+    def serving(self, content: Path):
+        saved = standard.core.set_root(content)
+        try:
+            yield
+        finally:
+            standard.core.set_root(saved)
+
+    def files(self) -> dict:
+        return {p: p.read_bytes() for p in self.repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+
+    def test_check_fails_until_init_under_the_new_org_rewrites_what_the_old_one_wrote(self):
+        mk, pr_title = self.repo / "Makefile", self.repo / ".github/workflows/pr-title.yml"
+        self.assertIn("OKT ?= $(OKT_HOME)/tools/okt", mk.read_text())
+        self.assertIn("acme org standard", pr_title.read_text())
+        self.assertIn("The acme org working agreement applies", (self.repo / "AGENTS.md").read_text())
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        for failing in ("the org-check block is the current one (it finds okt at engine/tools/okt): run "
+                        "`okt standard init`, which replaces it with the current one",
+                        "PR titles are checked for a gitmoji: run `okt standard init`",
+                        "AGENTS.md points to the org working agreement: run `okt standard init`",
+                        "AGENTS.md says how changes ship (/sdlc:ship): run `okt standard init`",
+                        "AGENTS.md names nothing the org replaced: run `okt standard init`, which renames "
+                        "/acme:handoff, /acme:review, /acme:ship, /acme:steward, /acme:task-intake to the sdlc "
+                        "plugin's names",
+                        ".gitignore names nothing the org replaced: run `okt standard init`, which renames "
+                        "/acme:handoff to the sdlc plugin's names"):
+            self.assertIn(f"[FAIL] {failing}", out)
+        code, out = self.okt("standard", "init", "--dir", str(self.repo), "--summary", "A demo app.", "--owner", "@o")
+        self.assertEqual(code, 0, out)
+        self.assertIn("+ updated the org-check block in the Makefile", out)
+        text = mk.read_text()
+        self.assertTrue(text.startswith("check: lint test org-check ## Everything"), text)
+        self.assertTrue(text.endswith(standard.make_target()), text)
+        self.assertEqual(text.count("\norg-check:"), 1, text)
+        self.assertEqual(pr_title.read_text(), standard.pr_title_workflow())
+        for doc in ("Makefile", "AGENTS.md", "CONTRIBUTING.md", ".gitignore", ".github/workflows/pr-title.yml"):
+            self.assertNotIn("acme", (self.repo / doc).read_text(), doc)
+        agents = (self.repo / "AGENTS.md").read_text()
+        self.assertIn("The globex org working agreement applies (`okt get working-agreement`", agents)
+        self.assertIn(standard.agreement(), agents)
+        self.assertIn("Run `/sdlc:review`, which dispatches independent reviewers", agents)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("[FAIL]", out)
+        before = self.files()
+        self.assertIn("nothing to change", self.okt("standard", "init", "--dir", str(self.repo))[1])
+        self.assertEqual(before, self.files())
+
+    def test_an_old_orgs_block_the_repo_edited_is_left_alone_and_check_asks_for_a_manual_update(self):
+        mk = self.repo / "Makefile"
+        edited = self.acme_block.replace("Skipped, with a notice", "Skipped here")
+        mk.write_text(mk.read_text().replace(self.acme_block, edited))
+        code, out = self.okt("standard", "init", "--dir", str(self.repo), "--summary", "A demo app.", "--owner", "@o")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("org-check block", out)
+        self.assertIn(edited, mk.read_text())
+        self.assertNotIn(standard.make_target(), mk.read_text())
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn(EDITED_BLOCK_FAIL, out)
+        self.assertEqual(out.count("[FAIL]"), 1, out)
 
 
 class SessionStartTest(RepoCase):
